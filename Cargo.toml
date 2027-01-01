@@ -1,12 +1,13 @@
 [package]
 name = "horizon-tycho"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/HorizonPanel/Tycho"
 description = "Local lunar and solar events for Horizon Widgets API v1"
 
 [dependencies]
+base64 = "0.22.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time", "Win32_System_Pipes", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Time", "Win32_System_Pipes", "Win32_Storage_FileSystem"] }

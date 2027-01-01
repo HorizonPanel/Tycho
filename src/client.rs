@@ -12,7 +12,15 @@ const PIPE: &str = r"\\.\pipe\Horizon.Widgets.v1";
 const LIMIT: usize = 65536;
 
 #[derive(Serialize)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: String,
+}
+#[derive(Serialize)]
 pub struct Widget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<Image>,
     pub id: String,
     pub title: String,
     pub icon: String,
@@ -58,12 +66,38 @@ fn send(w: &mut impl Write, widget: &Widget, register: bool) -> io::Result<()> {
     }
     w.write_all(&bytes)
 }
+fn registration_error(code: String, message: String) -> io::Error {
+    if code == "invalid_request" && message.starts_with("unknown field `image`") {
+        return io::Error::new(io::ErrorKind::Unsupported, message);
+    }
+    io::Error::other(format!("{code}: {message}"))
+}
+fn negotiate<T>(
+    mut widget: Widget,
+    mut register: impl FnMut(&Widget) -> io::Result<T>,
+) -> io::Result<T> {
+    match register(&widget) {
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                && e.to_string().starts_with("unknown field `image`")
+                && widget.image.is_some() =>
+        {
+            widget.image = None;
+            register(&widget)
+        }
+        result => result,
+    }
+}
 pub struct Client {
     writer: File,
     pending: Vec<u8>,
+    graphics: bool,
 }
 impl Client {
-    pub fn connect(widget: &Widget) -> io::Result<Self> {
+    pub fn connect(widget: Widget) -> io::Result<Self> {
+        negotiate(widget, Self::register)
+    }
+    fn register(widget: &Widget) -> io::Result<Self> {
         let until = Instant::now() + Duration::from_secs(3);
         let mut writer = loop {
             match OpenOptions::new()
@@ -82,12 +116,13 @@ impl Client {
         let mut client = Self {
             writer,
             pending: Vec::new(),
+            graphics: widget.image.is_some(),
         };
         loop {
             match client.try_recv()? {
                 Some(ServerMessage::Registered) => return Ok(client),
                 Some(ServerMessage::Error { code, message }) => {
-                    return Err(io::Error::other(format!("{code}: {message}")))
+                    return Err(registration_error(code, message));
                 }
                 Some(_) => return Err(io::ErrorKind::InvalidData.into()),
                 None if Instant::now() >= until => return Err(io::ErrorKind::TimedOut.into()),
@@ -129,8 +164,11 @@ impl Client {
         }
         frame(&mut self.pending)
     }
-    pub fn update(&mut self, widget: &Widget) -> io::Result<()> {
-        send(&mut self.writer, widget, false)
+    pub fn update(&mut self, mut widget: Widget) -> io::Result<()> {
+        if !self.graphics {
+            widget.image = None;
+        }
+        send(&mut self.writer, &widget, false)
     }
 }
 
@@ -156,5 +194,33 @@ fn protocol() {
         assert_eq!(v["type"], if first { "register" } else { "update" });
         assert_eq!(v["version"].as_u64(), first.then_some(1));
         assert_eq!(v["widget"]["id"], crate::ID);
+    }
+}
+
+#[test]
+fn fallback_is_limited_to_legacy_hosts() {
+    for (code, message, retry) in [
+        (
+            "invalid_request",
+            "unknown field `image`, expected ...",
+            true,
+        ),
+        ("denied", "unknown field `image`", false),
+        ("invalid_request", "invalid image dimensions", false),
+        ("duplicate_id", "duplicate widget id", false),
+    ] {
+        let mut calls = 0;
+        let result = negotiate(crate::widget(1718928000, None, false), |w| {
+            calls += 1;
+            if calls == 1 {
+                assert!(w.image.is_some());
+                Err(registration_error(code.into(), message.into()))
+            } else {
+                assert!(w.image.is_none() && !w.icon.is_empty());
+                Ok(())
+            }
+        });
+        assert_eq!(result.is_ok(), retry);
+        assert_eq!(calls, if retry { 2 } else { 1 });
     }
 }

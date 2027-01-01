@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod astro;
 mod client;
+mod moon;
 mod platform;
 use client::{Button, Client, ServerMessage, Widget};
 use platform::{data_dir, now, to_local, DAY};
@@ -25,6 +26,32 @@ const PHASES: [&str; 8] = [
 ];
 const ICONS: [&str; 8] = ["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
 
+// Keep the main phase names within three degrees of each crossing.
+// The panel icon independently approximates the silhouette in eight steps.
+fn phase_name(angle: f64) -> &'static str {
+    let nearest = (angle / 90.).round();
+    let index = if (angle - 90. * nearest).abs() <= 3. {
+        2 * nearest as usize % 8
+    } else {
+        2 * (angle / 90.) as usize + 1
+    };
+    PHASES[index]
+}
+#[test]
+fn phase_labels() {
+    for (a, i) in [
+        (359., 0),
+        (38., 1),
+        (90., 2),
+        (111., 3),
+        (180., 4),
+        (248., 5),
+        (270., 6),
+        (321., 7),
+    ] {
+        assert_eq!(phase_name(a), PHASES[i]);
+    }
+}
 fn location() -> Option<Town> {
     let bytes = std::fs::read(data_dir().join("tycho-location.json")).ok()?;
     let t: Town = serde_json::from_slice(&bytes).ok()?;
@@ -94,7 +121,7 @@ fn widget(t: i64, place: Option<&Town>, local: bool) -> Widget {
     } else {
         let mut body = format!(
             "{} · {:.1} сут. от новолуния\nОсвещено {:.1}%\n\nБлижайшие фазы · время компьютера",
-            PHASES[i],
+            phase_name(astro::light(t).1),
             age,
             k * 100.
         );
@@ -114,32 +141,44 @@ fn widget(t: i64, place: Option<&Town>, local: bool) -> Widget {
         id: ID.into(),
         title: "Tycho".into(),
         icon: ICONS[i].into(),
+        image: Some(moon::thumbnail(t)),
         value: format!("{:.0}%", 100. * k),
         body,
         color: Some("#B5BCFF".into()),
-        buttons: vec![Button {
-            id: "toggle".into(),
-            label: if local {
-                "Фазы Луны"
-            } else {
-                "Восходы и сумерки"
-            }
-            .into(),
-        }],
+        buttons: vec![
+            Button {
+                id: "toggle".into(),
+                label: if local {
+                    "Фазы Луны"
+                } else {
+                    "Восходы и сумерки"
+                }
+                .into(),
+            },
+            Button {
+                id: "moon".into(),
+                label: "Лунный цикл".into(),
+            },
+        ],
     }
 }
 
 fn run() -> io::Result<()> {
+    let mut window = moon::Launcher::default();
     let mut local = false;
     let mut t = now();
     let mut place = location();
-    let mut client = Client::connect(&widget(t, place.as_ref(), local))?;
+    let mut client = Client::connect(widget(t, place.as_ref(), local))?;
     let mut check = std::time::Instant::now();
     loop {
         let change = match client.try_recv()? {
             Some(ServerMessage::Event { action, .. }) if action == "toggle" => {
                 local = !local;
                 true
+            }
+            Some(ServerMessage::Event { action }) if action == "moon" => {
+                let _ = window.open(); // A launch failure must not disconnect the widget.
+                false
             }
             Some(ServerMessage::Error { .. }) => return Ok(()),
             _ => false,
@@ -151,7 +190,7 @@ fn run() -> io::Result<()> {
             if change || current != place || time / 60 != t / 60 {
                 t = time;
                 place = current;
-                client.update(&widget(t, place.as_ref(), local))?;
+                client.update(widget(t, place.as_ref(), local))?;
             }
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -161,7 +200,7 @@ fn run() -> io::Result<()> {
 fn manifest(exe: &std::path::Path) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec_pretty(&serde_json::json!({
         "schema":1,"id":ID,"name":"Tycho","version":env!("CARGO_PKG_VERSION"),"api":1,"icon":"☾","executable":exe,"args":[],
-        "widgets":[{"id":ID,"title":"Tycho","actions":["toggle"]}]
+        "widgets":[{"id":ID,"title":"Tycho","actions":["toggle","moon"]}]
     }))?;
     if !exe.is_absolute() || exe.starts_with(r"\\") {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -169,6 +208,9 @@ fn manifest(exe: &std::path::Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 fn main() -> io::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--moon")) {
+        return moon::run();
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--register")) {
         let bytes = manifest(&std::env::current_exe()?)?;
         return platform::write_atomic(
@@ -181,7 +223,12 @@ fn main() -> io::Result<()> {
 
 #[test]
 fn widget_contract() {
-    manifest(std::path::Path::new(r"C:\Apps\horizon-tycho.exe")).unwrap();
+    let bytes = manifest(std::path::Path::new(r"C:\Apps\horizon-tycho.exe")).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        data["widgets"][0]["actions"],
+        serde_json::json!(["toggle", "moon"])
+    );
     let town = Town {
         name: "Гринвич".into(),
         lat: 51.48,
@@ -191,7 +238,39 @@ fn widget_contract() {
         for place in [None, Some(&town)] {
             let w = widget(1718928000, place, local);
             assert_eq!(w.buttons[0].id, "toggle");
+            assert_eq!(w.buttons[1].id, "moon");
             assert_eq!(w.body.contains("Гринвич"), local && place.is_some());
+        }
+    }
+}
+
+#[test]
+fn live_image() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let t = 1712604060;
+    let (_, _, _, next) = astro::phase(t);
+    let mut previous = Vec::new();
+    for (phase, time) in next {
+        let w = widget(time, None, false);
+        let img = w.image.as_ref().unwrap();
+        let data = STANDARD.decode(&img.rgba).unwrap();
+        assert_eq!(data.len(), 64 * 64 * 4);
+        assert_ne!(data, previous);
+        assert_eq!(data[3], 0);
+        let pixel = |x: usize| data[4 * (64 * 32 + x)];
+        match phase {
+            0 => assert!(pixel(16) < 90 && pixel(48) < 90),
+            1 => assert!(pixel(16) < 90 && pixel(48) > 90),
+            2 => assert!(pixel(16) > 90 && pixel(48) > 90),
+            _ => assert!(pixel(16) > 90 && pixel(48) < 90),
+        }
+        previous = data;
+        if let Some(dir) = std::env::var_os("TYCHO_FIXTURES") {
+            std::fs::write(
+                std::path::PathBuf::from(dir).join(format!("phase-{phase}.json")),
+                serde_json::to_vec(&w).unwrap(),
+            )
+            .unwrap();
         }
     }
 }

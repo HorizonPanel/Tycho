@@ -74,10 +74,15 @@ fn angle(t: i64) -> f64 {
     (s.moon - s.sun).rem_euclid(360.)
 }
 
-pub fn phase(t: i64) -> (usize, f64, f64, [(usize, i64); 4]) {
+/// Illuminated fraction and elongation in degrees (waxing before 180°).
+pub fn light(t: i64) -> (f64, f64) {
     let s = sky(t);
-    let a = angle(t);
-    let k = (1. - cos(a) * cos(s.lat)) / 2.;
+    let a = (s.moon - s.sun).rem_euclid(360.);
+    ((1. - cos(a) * cos(s.lat)) / 2., a)
+}
+
+pub fn phase(t: i64) -> (usize, f64, f64, [(usize, i64); 4]) {
+    let (k, a) = light(t);
     // Unwrap around each target within a bracket narrower than a lunation.
     let crossing = |target: f64| {
         let estimate = t + ((target - a) * 7087.) as i64;
