@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!v0.23.0"] # This unsigned release is uploaded manually.
 
 permissions:
   contents: read
