@@ -169,13 +169,19 @@ fn widget(t: i64, place: Option<&Town>, local: bool) -> Widget {
     }
 }
 
-fn run() -> io::Result<()> {
-    let mut window = moon::Launcher::default();
+fn run(pipe: &str) -> io::Result<()> {
     let mut panel = moon::Panel::new();
+    let result = serve(pipe, &mut panel);
+    panel.finish_detached();
+    result
+}
+
+fn serve(pipe: &str, panel: &mut moon::Panel) -> io::Result<()> {
+    let mut window = moon::Launcher::default();
     let mut local = false;
     let mut t = now();
     let mut place = location();
-    let mut client = Client::connect(panel.widget(widget(t, place.as_ref(), local)))?;
+    let mut client = Client::connect(pipe, panel.widget(widget(t, place.as_ref(), local)))?;
     let mut check = std::time::Instant::now();
     loop {
         let mut change = false;
@@ -217,6 +223,7 @@ fn run() -> io::Result<()> {
 fn manifest(exe: &std::path::Path) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec_pretty(&serde_json::json!({
         "schema":1,"id":ID,"name":"Tycho","version":env!("CARGO_PKG_VERSION"),"api":1,"icon":"☾","executable":exe,"args":[],
+        "updates":{"provider":"github","repository":"HorizonPanel/Tycho","asset":"horizon-tycho.exe","channel":"stable"},
         "widgets":[{"id":ID,"title":"Tycho","actions":["toggle","moon"]}]
     }))?;
     if !exe.is_absolute() || exe.starts_with(r"\\") {
@@ -225,17 +232,36 @@ fn manifest(exe: &std::path::Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 fn main() -> io::Result<()> {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--moon")) {
-        return moon::run();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => run(client::PIPE),
+        [flag] if flag == "--moon" => moon::run(),
+        [flag] if flag == "--version" => {
+            use io::Write;
+            writeln!(io::stdout(), "Tycho {}", env!("CARGO_PKG_VERSION"))
+        }
+        [flag] if flag == "--register" || flag == "--register-horizon" => {
+            let bytes = manifest(&std::env::current_exe()?)?;
+            platform::write_atomic(
+                &data_dir().join("extensions").join(format!("{ID}.json")),
+                &bytes,
+            )
+        }
+        [flag, name] if flag == "--pipe" => {
+            let name = name.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+            let valid = name.strip_prefix(r"\\.\pipe\").is_some_and(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            });
+            if !valid {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            run(name)
+        }
+        _ => Err(io::ErrorKind::InvalidInput.into()),
     }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--register")) {
-        let bytes = manifest(&std::env::current_exe()?)?;
-        return platform::write_atomic(
-            &data_dir().join("extensions").join(format!("{ID}.json")),
-            &bytes,
-        );
-    }
-    run()
 }
 
 #[test]

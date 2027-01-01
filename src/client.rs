@@ -8,7 +8,7 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
-const PIPE: &str = r"\\.\pipe\Horizon.Widgets.v1";
+pub const PIPE: &str = r"\\.\pipe\Horizon.Widgets.v1";
 const LIMIT: usize = 65536;
 
 #[derive(Serialize)]
@@ -122,23 +122,18 @@ pub struct Client {
     canvas: bool,
 }
 impl Client {
-    pub fn connect(widget: Widget) -> io::Result<Self> {
-        negotiate(widget, Self::register)
+    pub fn connect(pipe: &str, widget: Widget) -> io::Result<Self> {
+        negotiate(widget, |w| Self::register(pipe, w))
     }
-    fn register(widget: &Widget) -> io::Result<Self> {
+    fn register(pipe: &str, widget: &Widget) -> io::Result<Self> {
         let until = Instant::now() + Duration::from_secs(3);
         let mut writer = loop {
             match OpenOptions::new()
                 .read(true)
                 .write(true)
                 .security_qos_flags(SECURITY_IDENTIFICATION)
-                .open({
-                    #[cfg(test)]
-                    let pipe = std::env::var("TYCHO_TEST_PIPE").unwrap_or_else(|_| PIPE.into());
-                    #[cfg(not(test))]
-                    let pipe = PIPE;
-                    pipe
-                }) {
+                .open(pipe)
+            {
                 Err(e) if e.raw_os_error() == Some(231) && Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
@@ -288,5 +283,5 @@ fn isolated_provider() {
     assert!(std::env::var("TYCHO_TEST_PIPE")
         .unwrap()
         .starts_with(r"\\.\pipe\Horizon.Widgets.Test."));
-    let _ = crate::run();
+    crate::run(&std::env::var("TYCHO_TEST_PIPE").unwrap()).unwrap();
 }

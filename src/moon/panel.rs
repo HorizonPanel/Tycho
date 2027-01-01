@@ -156,6 +156,13 @@ impl Panel {
         }
         self.dirty = true;
     }
+    /// Ending the widget connection must not close a user's detached window.
+    pub fn finish_detached(&mut self) {
+        while !self.hwnd.is_null() {
+            self.pump();
+            std::thread::sleep(std::time::Duration::from_millis(self.delay()));
+        }
+    }
     pub fn pump(&mut self) {
         unsafe {
             let mut msg = MSG::default();
@@ -246,4 +253,12 @@ fn inline_controls_and_detach() {
     panel.event("hide");
     panel.event("key 36");
     STATE.with(|s| assert!(!s.borrow().live));
+    panel.event("open");
+    panel.event("detach");
+    assert!(!panel.hwnd.is_null());
+    unsafe {
+        assert_ne!(PostMessageW(panel.hwnd, WM_CLOSE, 0, 0), 0);
+    }
+    panel.finish_detached();
+    assert!(panel.hwnd.is_null());
 }

@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'HorizonPanel/Tycho'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.ref_name }}
+      REPOSITORY: HorizonPanel/Tycho
+      ASSET: horizon-tycho.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - name: Check release tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tr -d '\r' < Cargo.toml | grep -Fx "version = \"${TAG#v}\""
+      - name: Test and build
+        run: |
+          cargo test --workspace --locked
+          cargo build --release --locked --bin horizon-tycho
+          test "$(target/release/"$ASSET" --version | tr -d '\r')" = "Tycho ${TAG#v}"
+      - name: Export the portable plugin manifest
+        shell: pwsh
+        run: |
+          $env:HORIZON_HOME = Join-Path $env:RUNNER_TEMP "plugin-profile"
+          $binary = Join-Path "target/release" $env:ASSET
+          $job = Start-Process -FilePath $binary -ArgumentList '--register-horizon' -WindowStyle Hidden -Wait -PassThru
+          if ($job.ExitCode) { throw "Registration failed" }
+          $files = @(Get-ChildItem "$env:HORIZON_HOME/extensions" -Filter '*.json')
+          if ($files.Count -ne 1) { throw "Expected one extension" }
+          $plugin = Get-Content -LiteralPath $files[0].FullName -Raw | ConvertFrom-Json
+          if ($plugin.updates.repository -cne $env:REPOSITORY -or $plugin.updates.asset -cne $env:ASSET -or "v$($plugin.version)" -cne $env:TAG) { throw "Invalid release identity" }
+          $plugin.PSObject.Properties.Remove('executable')
+          $plugin | ConvertTo-Json -Depth 16 -Compress | Set-Content target/release/horizon-plugin.json -Encoding utf8NoBOM
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-binary
+          path: |
+            target/release/horizon-tycho.exe
+            target/release/horizon-plugin.json
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      REPOSITORY: HorizonPanel/Tycho
+      ASSET: horizon-tycho.exe
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binary
+          path: target/release
+      - name: Sign release with Ed25519
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_PUBLIC_KEY" =~ ^[a-fA-F0-9]{64}$ ]]
+          test -n "$RELEASE_SIGNING_KEY"
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -f "$dir/key.pem" "$dir/pub.pem" "$dir/message"; rmdir "$dir"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$dir/key.pem"
+          unset RELEASE_SIGNING_KEY
+          openssl pkey -in "$dir/key.pem" -pubout -out "$dir/pub.pem"
+          pub="$(openssl pkey -pubin -in "$dir/pub.pem" -outform DER | od -An -v -tx1 | tr -d '[:space:]')"
+          test "$pub" = "302a300506032b6570032100${RELEASE_PUBLIC_KEY,,}"
+          sha="$(sha256sum "target/release/$ASSET" | cut -d ' ' -f1)"
+          printf 'HorizonUpdate/v1\n%s\n%s\n%s\n%s\n' "$REPOSITORY" "$TAG" "$ASSET" "$sha" > "$dir/message"
+          openssl pkeyutl -sign -rawin -inkey "$dir/key.pem" -in "$dir/message" -out "$ASSET.sig"
+          openssl pkeyutl -verify -rawin -pubin -inkey "$dir/pub.pem" -in "$dir/message" -sigfile "$ASSET.sig"
+      - name: Publish signed binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" "target/release/$ASSET" "$ASSET.sig" target/release/horizon-plugin.json \
+            --repo "$REPOSITORY" --verify-tag --title "Tycho ${TAG#v}" --generate-notes
