@@ -88,7 +88,7 @@ fn pair(e: &astro::Events) -> String {
     let time = |t: Option<i64>| t.map(clock).unwrap_or_else(|| "—".into());
     format!("↑ {}    ↓ {}", time(e.rise), time(e.set))
 }
-fn local_events(t: i64, place: &Town) -> String {
+fn event_rows(t: i64, place: &Town) -> [(&'static str, String); 6] {
     let day = to_local(t).div_euclid(DAY) * DAY;
     let (a, b, c) = (midnight(day - DAY), midnight(day), midnight(day + DAY));
     let calc = |moon, limit| astro::events(b, c, place.lat, place.lon, moon, limit);
@@ -96,20 +96,25 @@ fn local_events(t: i64, place: &Town) -> String {
     let prev = astro::events(a, b, place.lat, place.lon, false, -0.833);
     let mins = (sun.above + 30) / 60;
     let diff = mins - (prev.above + 30) / 60;
-    let mut body = format!(
-        "{} · время компьютера\nСолнце    {}\nЛуна         {}\nСветовой день   {} ч {:02} мин ({diff:+} мин)\n\nГраницы сумерек",
-        place.name,
-        pair(&sun),
-        pair(&calc(true, 0.)),
-        mins / 60,
-        mins % 60
-    );
-    for (name, h) in [
-        ("Гражданские", -6.),
-        ("Навигационные", -12.),
-        ("Астрономические", -18.),
-    ] {
-        body.push_str(&format!("\n{name}   {}", pair(&calc(false, h))));
+    [
+        ("Солнце", pair(&sun)),
+        ("Луна", pair(&calc(true, 0.))),
+        (
+            "Световой день",
+            format!("{} ч {:02} мин ({diff:+} мин)", mins / 60, mins % 60),
+        ),
+        ("Гражданские", pair(&calc(false, -6.))),
+        ("Навигационные", pair(&calc(false, -12.))),
+        ("Астрономические", pair(&calc(false, -18.))),
+    ]
+}
+fn local_events(t: i64, place: &Town) -> String {
+    let mut body = format!("{} · время компьютера", place.name);
+    for (i, (name, value)) in event_rows(t, place).into_iter().enumerate() {
+        if i == 3 {
+            body.push_str("\n\nГраницы сумерек");
+        }
+        body.push_str(&format!("\n{name}   {value}"));
     }
     body
 }
@@ -138,6 +143,7 @@ fn widget(t: i64, place: Option<&Town>, local: bool) -> Widget {
         body
     };
     Widget {
+        canvas: None,
         id: ID.into(),
         title: "Tycho".into(),
         icon: ICONS[i].into(),
@@ -165,24 +171,35 @@ fn widget(t: i64, place: Option<&Town>, local: bool) -> Widget {
 
 fn run() -> io::Result<()> {
     let mut window = moon::Launcher::default();
+    let mut panel = moon::Panel::new();
     let mut local = false;
     let mut t = now();
     let mut place = location();
-    let mut client = Client::connect(widget(t, place.as_ref(), local))?;
+    let mut client = Client::connect(panel.widget(widget(t, place.as_ref(), local)))?;
     let mut check = std::time::Instant::now();
     loop {
-        let change = match client.try_recv()? {
-            Some(ServerMessage::Event { action, .. }) if action == "toggle" => {
-                local = !local;
-                true
+        let mut change = false;
+        for _ in 0..64 {
+            let Some(message) = client.try_recv()? else {
+                break;
+            };
+            match message {
+                ServerMessage::Event { action, .. } if action == "toggle" => {
+                    local = !local;
+                    change = true;
+                }
+                ServerMessage::Event { action, text } if action == "moon" => {
+                    if text.is_empty() {
+                        let _ = window.open();
+                    } else {
+                        panel.event(&text);
+                    }
+                }
+                ServerMessage::Error { .. } => return Ok(()),
+                _ => (),
             }
-            Some(ServerMessage::Event { action }) if action == "moon" => {
-                let _ = window.open(); // A launch failure must not disconnect the widget.
-                false
-            }
-            Some(ServerMessage::Error { .. }) => return Ok(()),
-            _ => false,
-        };
+        }
+        panel.pump();
         if change || check.elapsed() >= Duration::from_secs(5) {
             check = std::time::Instant::now();
             let current = location();
@@ -190,10 +207,10 @@ fn run() -> io::Result<()> {
             if change || current != place || time / 60 != t / 60 {
                 t = time;
                 place = current;
-                client.update(widget(t, place.as_ref(), local))?;
+                client.update(panel.widget(widget(t, place.as_ref(), local)))?;
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(panel.delay()));
     }
 }
 

@@ -18,7 +18,16 @@ pub struct Image {
     pub rgba: String,
 }
 #[derive(Serialize)]
+pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    pub token: u64,
+    pub action: &'static str,
+}
+#[derive(Serialize)]
 pub struct Widget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<Canvas>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<Image>,
     pub id: String,
@@ -38,8 +47,15 @@ pub struct Button {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     Registered,
-    Event { action: String },
-    Error { code: String, message: String },
+    Event {
+        action: String,
+        #[serde(default)]
+        text: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 fn frame(buf: &mut Vec<u8>) -> io::Result<Option<ServerMessage>> {
@@ -67,7 +83,10 @@ fn send(w: &mut impl Write, widget: &Widget, register: bool) -> io::Result<()> {
     w.write_all(&bytes)
 }
 fn registration_error(code: String, message: String) -> io::Error {
-    if code == "invalid_request" && message.starts_with("unknown field `image`") {
+    if code == "invalid_request"
+        && (message.starts_with("unknown field `image`")
+            || message.starts_with("unknown field `canvas`"))
+    {
         return io::Error::new(io::ErrorKind::Unsupported, message);
     }
     io::Error::other(format!("{code}: {message}"))
@@ -76,22 +95,31 @@ fn negotiate<T>(
     mut widget: Widget,
     mut register: impl FnMut(&Widget) -> io::Result<T>,
 ) -> io::Result<T> {
-    match register(&widget) {
-        Err(e)
-            if e.kind() == io::ErrorKind::Unsupported
-                && e.to_string().starts_with("unknown field `image`")
-                && widget.image.is_some() =>
-        {
-            widget.image = None;
-            register(&widget)
+    loop {
+        match register(&widget) {
+            Err(e)
+                if e.kind() == io::ErrorKind::Unsupported
+                    && e.to_string().starts_with("unknown field `canvas`")
+                    && widget.canvas.is_some() =>
+            {
+                widget.canvas = None;
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::Unsupported
+                    && e.to_string().starts_with("unknown field `image`")
+                    && widget.image.is_some() =>
+            {
+                widget.image = None;
+            }
+            result => return result,
         }
-        result => result,
     }
 }
 pub struct Client {
     writer: File,
     pending: Vec<u8>,
     graphics: bool,
+    canvas: bool,
 }
 impl Client {
     pub fn connect(widget: Widget) -> io::Result<Self> {
@@ -104,8 +132,13 @@ impl Client {
                 .read(true)
                 .write(true)
                 .security_qos_flags(SECURITY_IDENTIFICATION)
-                .open(PIPE)
-            {
+                .open({
+                    #[cfg(test)]
+                    let pipe = std::env::var("TYCHO_TEST_PIPE").unwrap_or_else(|_| PIPE.into());
+                    #[cfg(not(test))]
+                    let pipe = PIPE;
+                    pipe
+                }) {
                 Err(e) if e.raw_os_error() == Some(231) && Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
@@ -117,6 +150,7 @@ impl Client {
             writer,
             pending: Vec::new(),
             graphics: widget.image.is_some(),
+            canvas: widget.canvas.is_some(),
         };
         loop {
             match client.try_recv()? {
@@ -165,6 +199,9 @@ impl Client {
         frame(&mut self.pending)
     }
     pub fn update(&mut self, mut widget: Widget) -> io::Result<()> {
+        if !self.canvas {
+            widget.canvas = None;
+        }
         if !self.graphics {
             widget.image = None;
         }
@@ -182,7 +219,7 @@ fn protocol() {
         Ok(Some(ServerMessage::Registered))
     ));
     assert!(
-        matches!(frame(&mut reader),Ok(Some(ServerMessage::Event{action})) if action=="toggle")
+        matches!(frame(&mut reader),Ok(Some(ServerMessage::Event{action,..})) if action=="toggle")
     );
     assert!(frame(&mut reader).unwrap().is_none());
     assert!(frame(&mut vec![b'x'; LIMIT]).is_err());
@@ -223,4 +260,33 @@ fn fallback_is_limited_to_legacy_hosts() {
         assert_eq!(result.is_ok(), retry);
         assert_eq!(calls, if retry { 2 } else { 1 });
     }
+}
+#[test]
+fn legacy_canvas_fallback() {
+    let mut w = crate::widget(1718928000, None, false);
+    w.canvas = Some(Canvas {
+        width: 520,
+        height: 676,
+        token: 1,
+        action: "moon",
+    });
+    negotiate(w, |w| {
+        if w.canvas.is_some() {
+            return Err(registration_error(
+                "invalid_request".into(),
+                "unknown field `canvas`".into(),
+            ));
+        }
+        assert!(w.image.is_some());
+        Ok(())
+    })
+    .unwrap();
+}
+#[test]
+#[ignore = "requires isolated Widgets API host"]
+fn isolated_provider() {
+    assert!(std::env::var("TYCHO_TEST_PIPE")
+        .unwrap()
+        .starts_with(r"\\.\pipe\Horizon.Widgets.Test."));
+    let _ = crate::run();
 }

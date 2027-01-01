@@ -1,5 +1,7 @@
+mod panel;
 mod render;
 use crate::{astro, clock, now, phase_name, platform};
+pub use panel::Panel;
 pub use render::thumbnail;
 use render::{H, W};
 use std::{
@@ -54,6 +56,7 @@ struct Model {
     playing: bool,
     live: bool,
     drag: bool,
+    tab: usize,
     last: Instant,
 }
 impl Model {
@@ -72,6 +75,7 @@ impl Model {
             live: true,
             playing: false,
             drag: false,
+            tab: 0,
             last: Instant::now(),
         }
     }
@@ -101,6 +105,42 @@ impl Model {
         self.live = false;
         self.last = Instant::now();
     }
+    fn down(&mut self, x: i32, y: i32) {
+        self.drag = false;
+        if (620..665).contains(&y) && (35..485).contains(&x) {
+            self.tab = ((x - 35) / 150) as usize;
+            if self.tab != 0 {
+                self.playing = false;
+            }
+        } else if self.tab == 0 && (460..550).contains(&y) && (30..490).contains(&x) {
+            self.drag = true;
+            let p = (x - 52) as f64 / 416.;
+            self.seek(if y < 501 { (p * 4.).round() / 4. } else { p });
+        } else if self.tab == 0 && (564..606).contains(&y) {
+            match x {
+                46..=254 => self.toggle(),
+                266..=474 => self.key(36),
+                _ => (),
+            }
+        }
+    }
+    fn key(&mut self, key: usize) {
+        match key {
+            32 if self.tab == 0 => self.toggle(),
+            36 => {
+                let tab = self.tab;
+                *self = Self::new(now());
+                self.tab = tab;
+            }
+            37 | 39 => {
+                self.cursor = (self.cursor + if key == 37 { -86400. } else { 86400. })
+                    .clamp(self.stops[0] as f64, self.stops[4] as f64);
+                self.live = false;
+                self.playing = false;
+            }
+            _ => (),
+        }
+    }
     fn tick(&mut self) -> bool {
         if self.playing {
             let duration = (self.stops[4] - self.stops[0]) as f64;
@@ -111,7 +151,7 @@ impl Model {
             return true;
         }
         if self.live && self.time() / 60 != now() / 60 {
-            *self = Self::new(now());
+            self.key(36);
             return true;
         }
         false
@@ -170,20 +210,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         WM_LBUTTONDOWN => {
-            if (460..550).contains(&y) && (30..490).contains(&x) {
+            if STATE.with(|s| {
+                let mut m = s.borrow_mut();
+                m.down(x, y);
+                m.drag
+            }) {
                 SetCapture(hwnd);
-                STATE.with(|s| {
-                    let mut m = s.borrow_mut();
-                    m.drag = true;
-                    let p = (x - 52) as f64 / 416.;
-                    m.seek(if y < 501 { (p * 4.).round() / 4. } else { p });
-                });
-            } else if (564..606).contains(&y) {
-                STATE.with(|s| match x {
-                    46..=254 => s.borrow_mut().toggle(),
-                    266..=474 => *s.borrow_mut() = Model::new(now()),
-                    _ => {}
-                });
             }
             refresh(hwnd);
         }
@@ -213,20 +245,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 DestroyWindow(hwnd);
                 return 0;
             }
-            STATE.with(|s| {
-                let mut m = s.borrow_mut();
-                match key {
-                    32 => m.toggle(),
-                    36 => *m = Model::new(now()),
-                    37 | 39 => {
-                        m.cursor = (m.cursor + if key == 37 { -86400. } else { 86400. })
-                            .clamp(m.stops[0] as f64, m.stops[4] as f64);
-                        m.live = false;
-                        m.playing = false;
-                    }
-                    _ => {}
-                }
-            });
+            STATE.with(|s| s.borrow_mut().key(key));
             refresh(hwnd);
         }
         WM_DESTROY => {
@@ -247,7 +266,7 @@ fn create() -> io::Result<HWND> {
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
         };
-        if RegisterClassW(&class) == 0 {
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(io::Error::last_os_error());
         }
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;

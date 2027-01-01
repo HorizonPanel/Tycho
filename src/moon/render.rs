@@ -1,7 +1,7 @@
 use super::*;
 const SURFACE: &[u8; 640 * 640 * 2] = include_bytes!("../../assets/moon.bin");
 pub const W: usize = 520;
-pub const H: usize = 624;
+pub const H: usize = 676;
 const GOLD: u32 = 0xffd497;
 const WHITE: u32 = 0xf6f7ff;
 const DIM: u32 = 0xa4b4cd;
@@ -125,6 +125,9 @@ pub fn thumbnail(t: i64) -> crate::client::Image {
     }
 }
 unsafe fn label(dc: HDC, x: i32, y: i32, size: i32, weight: i32, color: u32, s: &str) {
+    if s.is_empty() {
+        return;
+    }
     let font = CreateFontW(
         -size,
         0,
@@ -173,14 +176,44 @@ pub unsafe fn paint(dc: HDC, buf: &mut [u32], m: &Model) {
     let t = m.time();
     let (k, a) = astro::light(t);
     buf.copy_from_slice(&m.bg);
-    disk(buf, W, 260, 210, 137, k as f32, a < 180.);
-    for (i, &time) in m.stops.iter().enumerate() {
-        let (k, a) = astro::light(time);
-        disk(buf, W, 52 + i as i32 * 104, 484, 13, k as f32, a < 180.);
+    if m.tab == 0 {
+        disk(buf, W, 260, 210, 137, k as f32, a < 180.);
+        for (i, &time) in m.stops.iter().enumerate() {
+            let (k, a) = astro::light(time);
+            disk(buf, W, 52 + i as i32 * 104, 484, 13, k as f32, a < 180.);
+        }
+    } else {
+        for y in 0..H {
+            for p in &mut buf[y * W..(y + 1) * W] {
+                *p = (*p & 0xfefefe) >> 1;
+            }
+        }
+        if m.tab == 1 {
+            for (i, (_, time)) in astro::phase(t).3.into_iter().enumerate() {
+                let (light, angle) = astro::light(time);
+                disk(
+                    buf,
+                    W,
+                    90,
+                    176 + 112 * i as i32,
+                    36,
+                    light as f32,
+                    angle < 180.,
+                );
+            }
+        }
     }
     SetBkMode(dc, TRANSPARENT as i32);
     let date = platform::local(t);
-    label(dc, 77, 32, 14, 700, GOLD, "T Y C H O");
+    label(
+        dc,
+        99,
+        32,
+        14,
+        700,
+        GOLD,
+        ["ЛУННЫЙ ЦИКЛ", "ФАЗЫ ЛУНЫ", "ВОСХОДЫ"][m.tab],
+    );
     label(
         dc,
         386,
@@ -196,6 +229,84 @@ pub unsafe fn paint(dc: HDC, buf: &mut [u32], m: &Model) {
             clock(t)
         ),
     );
+    for (i, title) in ["Цикл", "Фазы", "Восходы"].into_iter().enumerate() {
+        let x = 110 + 150 * i as i32;
+        if i == m.tab {
+            pill(dc, x - 68, 623, 136, 38, 0x1c2a42);
+        }
+        label(
+            dc,
+            x,
+            641,
+            16,
+            600,
+            if i == m.tab { GOLD } else { DIM },
+            title,
+        );
+    }
+    if m.tab == 1 {
+        label(dc, 260, 89, 21, 600, GOLD, "Ближайшие фазы");
+        for (i, (j, time)) in astro::phase(t).3.into_iter().enumerate() {
+            let y = 176 + 112 * i as i32;
+            let date = platform::local(time);
+            label(dc, 300, y - 14, 21, 600, WHITE, crate::PHASES[2 * j]);
+            label(
+                dc,
+                300,
+                y + 16,
+                17,
+                500,
+                DIM,
+                &format!("{:02}.{:02}   ·   {}", date.wDay, date.wMonth, clock(time)),
+            );
+        }
+        label(dc, 260, 588, 15, 400, DIM, "Время компьютера");
+        return;
+    }
+    if m.tab == 2 {
+        if let Some(place) = crate::location() {
+            label(
+                dc,
+                260,
+                93,
+                18,
+                600,
+                GOLD,
+                &format!(
+                    "{}  ·  время компьютера",
+                    place.name.chars().take(24).collect::<String>()
+                ),
+            );
+            label(dc, 260, 357, 20, 600, GOLD, "Границы сумерек");
+            for (i, (name, value)) in crate::event_rows(t, &place).into_iter().enumerate() {
+                let y = 157 + i as i32 * 67 + if i >= 3 { 67 } else { 0 };
+                pill(dc, 26, y - 27, 468, 54, 0x142036);
+                label(dc, 130, y, 17, 500, DIM, name);
+                label(dc, 352, y, 17, 600, WHITE, &value);
+            }
+        } else {
+            label(dc, 260, 265, 23, 600, GOLD, "Восходы и сумерки");
+            label(
+                dc,
+                260,
+                325,
+                17,
+                500,
+                WHITE,
+                "Выберите город в «Погода и аккаунты»",
+            );
+            label(
+                dc,
+                260,
+                355,
+                17,
+                500,
+                DIM,
+                "и включите «Координаты для Tycho»",
+            );
+        }
+        return;
+    }
     label(dc, 260, 387, 30, 600, WHITE, phase_name(a));
     let age = if t >= m.stops[4] {
         0.
