@@ -1,0 +1,197 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+mod astro;
+mod client;
+mod platform;
+use client::{Button, Client, ServerMessage, Widget};
+use platform::{data_dir, now, to_local, DAY};
+#[derive(serde::Deserialize, PartialEq)]
+struct Town {
+    name: String,
+    lat: f64,
+    lon: f64,
+}
+use std::{io, time::Duration};
+
+const ID: &str = "org.horizon.tycho";
+const PHASES: [&str; 8] = [
+    "Новолуние",
+    "Молодая Луна",
+    "Первая четверть",
+    "Растущая Луна",
+    "Полнолуние",
+    "Убывающая Луна",
+    "Последняя четверть",
+    "Старая Луна",
+];
+const ICONS: [&str; 8] = ["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
+
+fn location() -> Option<Town> {
+    let bytes = std::fs::read(data_dir().join("tycho-location.json")).ok()?;
+    let t: Town = serde_json::from_slice(&bytes).ok()?;
+    ((-90.0..=90.0).contains(&t.lat) && (-180.0..=180.0).contains(&t.lon)).then_some(t)
+}
+
+fn clock(t: i64) -> String {
+    let m = to_local(t).rem_euclid(DAY) / 60;
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+// Find civil day boundaries independently, including 23/25 hour days.
+fn midnight(local: i64) -> i64 {
+    let (mut a, mut b) = (local - DAY, local + DAY);
+    while b - a > 1 {
+        let mid = (a + b) / 2;
+        if to_local(mid) < local {
+            a = mid
+        } else {
+            b = mid
+        }
+    }
+    b
+}
+fn pair(e: &astro::Events) -> String {
+    if e.rise.is_none() && e.set.is_none() {
+        return if e.above > 0 {
+            "весь день выше"
+        } else {
+            "весь день ниже"
+        }
+        .into();
+    }
+    let time = |t: Option<i64>| t.map(clock).unwrap_or_else(|| "—".into());
+    format!("↑ {}    ↓ {}", time(e.rise), time(e.set))
+}
+fn local_events(t: i64, place: &Town) -> String {
+    let day = to_local(t).div_euclid(DAY) * DAY;
+    let (a, b, c) = (midnight(day - DAY), midnight(day), midnight(day + DAY));
+    let calc = |moon, limit| astro::events(b, c, place.lat, place.lon, moon, limit);
+    let sun = calc(false, -0.833);
+    let prev = astro::events(a, b, place.lat, place.lon, false, -0.833);
+    let mins = (sun.above + 30) / 60;
+    let diff = mins - (prev.above + 30) / 60;
+    let mut body = format!(
+        "{} · время компьютера\nСолнце    {}\nЛуна         {}\nСветовой день   {} ч {:02} мин ({diff:+} мин)\n\nГраницы сумерек",
+        place.name,
+        pair(&sun),
+        pair(&calc(true, 0.)),
+        mins / 60,
+        mins % 60
+    );
+    for (name, h) in [
+        ("Гражданские", -6.),
+        ("Навигационные", -12.),
+        ("Астрономические", -18.),
+    ] {
+        body.push_str(&format!("\n{name}   {}", pair(&calc(false, h))));
+    }
+    body
+}
+
+fn widget(t: i64, place: Option<&Town>, local: bool) -> Widget {
+    let (i, k, age, next) = astro::phase(t);
+    let body = if local {
+        place.map(|p| local_events(t, p)).unwrap_or_else(|| "Для восходов и сумерек выберите местоположение в «Погода и аккаунты» и включите «Координаты для Tycho».".into())
+    } else {
+        let mut body = format!(
+            "{} · {:.1} сут. от новолуния\nОсвещено {:.1}%\n\nБлижайшие фазы · время компьютера",
+            PHASES[i],
+            age,
+            k * 100.
+        );
+        for (j, time) in next {
+            let date = platform::local(time);
+            body.push_str(&format!(
+                "\n{:02}.{:02}   {}    {}",
+                date.wDay,
+                date.wMonth,
+                clock(time),
+                PHASES[2 * j]
+            ));
+        }
+        body
+    };
+    Widget {
+        id: ID.into(),
+        title: "Tycho".into(),
+        icon: ICONS[i].into(),
+        value: format!("{:.0}%", 100. * k),
+        body,
+        color: Some("#B5BCFF".into()),
+        buttons: vec![Button {
+            id: "toggle".into(),
+            label: if local {
+                "Фазы Луны"
+            } else {
+                "Восходы и сумерки"
+            }
+            .into(),
+        }],
+    }
+}
+
+fn run() -> io::Result<()> {
+    let mut local = false;
+    let mut t = now();
+    let mut place = location();
+    let mut client = Client::connect(&widget(t, place.as_ref(), local))?;
+    let mut check = std::time::Instant::now();
+    loop {
+        let change = match client.try_recv()? {
+            Some(ServerMessage::Event { action, .. }) if action == "toggle" => {
+                local = !local;
+                true
+            }
+            Some(ServerMessage::Error { .. }) => return Ok(()),
+            _ => false,
+        };
+        if change || check.elapsed() >= Duration::from_secs(5) {
+            check = std::time::Instant::now();
+            let current = location();
+            let time = now();
+            if change || current != place || time / 60 != t / 60 {
+                t = time;
+                place = current;
+                client.update(&widget(t, place.as_ref(), local))?;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn manifest(exe: &std::path::Path) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema":1,"id":ID,"name":"Tycho","version":env!("CARGO_PKG_VERSION"),"api":1,"icon":"☾","executable":exe,"args":[],
+        "widgets":[{"id":ID,"title":"Tycho","actions":["toggle"]}]
+    }))?;
+    if !exe.is_absolute() || exe.starts_with(r"\\") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(bytes)
+}
+fn main() -> io::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--register")) {
+        let bytes = manifest(&std::env::current_exe()?)?;
+        return platform::write_atomic(
+            &data_dir().join("extensions").join(format!("{ID}.json")),
+            &bytes,
+        );
+    }
+    run()
+}
+
+#[test]
+fn widget_contract() {
+    manifest(std::path::Path::new(r"C:\Apps\horizon-tycho.exe")).unwrap();
+    let town = Town {
+        name: "Гринвич".into(),
+        lat: 51.48,
+        lon: 0.,
+    };
+    for local in [true, false] {
+        for place in [None, Some(&town)] {
+            let w = widget(1718928000, place, local);
+            assert_eq!(w.buttons[0].id, "toggle");
+            assert_eq!(w.body.contains("Гринвич"), local && place.is_some());
+        }
+    }
+}

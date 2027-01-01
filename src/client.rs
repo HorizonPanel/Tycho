@@ -1,0 +1,160 @@
+//! Horizon Widgets API v1, one connection per widget.
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+const PIPE: &str = r"\\.\pipe\Horizon.Widgets.v1";
+const LIMIT: usize = 65536;
+
+#[derive(Serialize)]
+pub struct Widget {
+    pub id: String,
+    pub title: String,
+    pub icon: String,
+    pub value: String,
+    pub body: String,
+    pub color: Option<String>,
+    pub buttons: Vec<Button>,
+}
+#[derive(Serialize)]
+pub struct Button {
+    pub id: String,
+    pub label: String,
+}
+#[derive(Deserialize, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    Registered,
+    Event { action: String },
+    Error { code: String, message: String },
+}
+
+fn frame(buf: &mut Vec<u8>) -> io::Result<Option<ServerMessage>> {
+    if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+        let msg = serde_json::from_slice(&buf[..i])?;
+        buf.drain(..=i);
+        return Ok(Some(msg));
+    }
+    if buf.len() >= LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(None)
+}
+fn send(w: &mut impl Write, widget: &Widget, register: bool) -> io::Result<()> {
+    let mut data = serde_json::json!({"type":"update","widget":widget});
+    if register {
+        data["type"] = "register".into();
+        data["version"] = 1.into();
+    }
+    let mut bytes = serde_json::to_vec(&data)?;
+    bytes.push(b'\n');
+    if bytes.len() > LIMIT {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    w.write_all(&bytes)
+}
+pub struct Client {
+    writer: File,
+    pending: Vec<u8>,
+}
+impl Client {
+    pub fn connect(widget: &Widget) -> io::Result<Self> {
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut writer = loop {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(PIPE)
+            {
+                Err(e) if e.raw_os_error() == Some(231) && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                other => break other?,
+            }
+        };
+        send(&mut writer, widget, true)?;
+        let mut client = Self {
+            writer,
+            pending: Vec::new(),
+        };
+        loop {
+            match client.try_recv()? {
+                Some(ServerMessage::Registered) => return Ok(client),
+                Some(ServerMessage::Error { code, message }) => {
+                    return Err(io::Error::other(format!("{code}: {message}")))
+                }
+                Some(_) => return Err(io::ErrorKind::InvalidData.into()),
+                None if Instant::now() >= until => return Err(io::ErrorKind::TimedOut.into()),
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+    pub fn try_recv(&mut self) -> io::Result<Option<ServerMessage>> {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        if !self.pending.contains(&b'\n') {
+            let mut available = 0;
+            // Keep the handle alive and request only the available byte count.
+            if unsafe {
+                PeekNamedPipe(
+                    self.writer.as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut available,
+                    null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if available == 0 {
+                return Ok(None);
+            }
+            let mut buf = [0; 4096];
+            let size = (available as usize)
+                .min(buf.len())
+                .min(LIMIT - self.pending.len());
+            let n = self.writer.read(&mut buf[..size])?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.pending.extend_from_slice(&buf[..n]);
+        }
+        frame(&mut self.pending)
+    }
+    pub fn update(&mut self, widget: &Widget) -> io::Result<()> {
+        send(&mut self.writer, widget, false)
+    }
+}
+
+#[test]
+fn protocol() {
+    let mut reader =
+        b"{\"type\":\"registered\"}\n{\"type\":\"event\",\"action\":\"toggle\",\"text\":\"\"}\n"
+            .to_vec();
+    assert!(matches!(
+        frame(&mut reader),
+        Ok(Some(ServerMessage::Registered))
+    ));
+    assert!(
+        matches!(frame(&mut reader),Ok(Some(ServerMessage::Event{action})) if action=="toggle")
+    );
+    assert!(frame(&mut reader).unwrap().is_none());
+    assert!(frame(&mut vec![b'x'; LIMIT]).is_err());
+    for first in [true, false] {
+        let mut bytes = Vec::new();
+        send(&mut bytes, &crate::widget(1718928000, None, false), first).unwrap();
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["type"], if first { "register" } else { "update" });
+        assert_eq!(v["version"].as_u64(), first.then_some(1));
+        assert_eq!(v["widget"]["id"], crate::ID);
+    }
+}
